@@ -2,10 +2,37 @@ package ultimate
 
 import (
 	"context"
+	"image"
 	"testing"
 
 	"github.com/c64uploader/go-ultimate/c64"
 )
+
+func TestCompositeSprites(t *testing.T) {
+	frame := image.NewPaletted(image.Rect(0, 0, 320, 200), c64.Palette())
+	for y := range 20 {
+		for x := range 20 {
+			frame.SetColorIndex(x, y, byte(c64.ColorRed))
+		}
+	}
+	raw := make([]byte, 64)
+	raw[0] = 0x80
+	sprites := c64.Sprites{{
+		Enabled: true,
+		X:       24,
+		Y:       50,
+		Color:   int(c64.ColorWhite),
+		Raw:     raw,
+	}}
+
+	compositeSprites(frame, sprites)
+	if got := frame.ColorIndexAt(0, 0); got != byte(c64.ColorWhite) {
+		t.Errorf("sprite pixel = %d, want white", got)
+	}
+	if got := frame.ColorIndexAt(1, 0); got != byte(c64.ColorRed) {
+		t.Errorf("transparent sprite pixel = %d, want red background", got)
+	}
+}
 
 func TestAssembleAndRun(t *testing.T) {
 	ms := newMockServer(t)
@@ -58,6 +85,8 @@ func TestSpriteXMSB(t *testing.T) {
 	ms.setMem(0x07F8, []byte{0, 0, 0, 0, 0, 0, 0, 0})
 	// CIA2 $DD00: VIC bank 0
 	ms.setMem(0xDD00, []byte{0x03})
+	// VIC $D018: screen at $0400
+	ms.setMem(0xD018, []byte{0x14})
 	// VIC sprite color registers $D027-$D02E
 	for i := range 8 {
 		ms.setMem(0xD027+uint16(i), []byte{byte(i + 1)})
@@ -76,18 +105,18 @@ func TestSpriteXMSB(t *testing.T) {
 	}
 
 	tests := []struct {
-		n        int
-		wantX    int // expected X (low byte + MSB*256)
-		hasMSB   bool
+		n      int
+		wantX  int // expected X (low byte + MSB*256)
+		hasMSB bool
 	}{
-		{0, 0x10 + 256, true},   // sprite 0: MSB set -> X = 0x10 + 256 = 0x110
-		{1, 0x30 + 256, true},   // sprite 1: MSB set -> X = 0x30 + 256 = 0x130
-		{2, 0x50, false},        // sprite 2: MSB clear -> X = 0x50
-		{3, 0x70, false},        // sprite 3: MSB clear
-		{4, 0x90, false},        // sprite 4: MSB clear
-		{5, 0xB0, false},        // sprite 5: MSB clear
-		{6, 0xD0, false},        // sprite 6: MSB clear
-		{7, 0xF0 + 256, true},   // sprite 7: MSB set -> X = 0xF0 + 256 = 0x1F0
+		{0, 0x10 + 256, true}, // sprite 0: MSB set -> X = 0x10 + 256 = 0x110
+		{1, 0x30 + 256, true}, // sprite 1: MSB set -> X = 0x30 + 256 = 0x130
+		{2, 0x50, false},      // sprite 2: MSB clear -> X = 0x50
+		{3, 0x70, false},      // sprite 3: MSB clear
+		{4, 0x90, false},      // sprite 4: MSB clear
+		{5, 0xB0, false},      // sprite 5: MSB clear
+		{6, 0xD0, false},      // sprite 6: MSB clear
+		{7, 0xF0 + 256, true}, // sprite 7: MSB set -> X = 0xF0 + 256 = 0x1F0
 	}
 
 	for _, tc := range tests {
@@ -106,9 +135,9 @@ func TestScreenMode(t *testing.T) {
 	ms := newMockServer(t)
 
 	tests := []struct {
-		name     string
+		name       string
 		d011, d016 byte
-		want      c64.ScreenMode
+		want       c64.ScreenMode
 	}{
 		{"text", 0x00, 0x00, c64.ScreenText},
 		{"multicolor text", 0x00, 0x10, c64.ScreenMulticolorText},
@@ -140,8 +169,8 @@ func TestScreenMode(t *testing.T) {
 
 func TestCharset(t *testing.T) {
 	ms := newMockServer(t)
-	ms.setMem(0xD018, []byte{0b00000100})         // charset bank = 2 -> address $1000
-	ms.setMem(0x1000, make([]byte, 2048))           // 2048 bytes of dot data at $1000
+	ms.setMem(0xD018, []byte{0b00000100})                                     // charset bank = 2 -> address $1000
+	ms.setMem(0x1000, make([]byte, 2048))                                     // 2048 bytes of dot data at $1000
 	ms.setMem(0x1001, []byte{0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00}) // checkerboard for char 0
 
 	client, err := New("", WithBaseURL(ms.server().URL))
@@ -234,7 +263,3 @@ func TestDebugServiceHasNoClientField(t *testing.T) {
 		t.Errorf("expected 0 lines, got %d", len(lines))
 	}
 }
-
-
-
-

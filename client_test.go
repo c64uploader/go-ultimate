@@ -646,6 +646,7 @@ func TestDebugSprites(t *testing.T) {
 	vic[3*2] = 100
 	vic[3*2+1] = 50
 	vic[0x15] = 0x08
+	vic[0x18] = 0x14
 	vic[0x27+3] = 2
 	m.setMem(0xD000, vic)
 

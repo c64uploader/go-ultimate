@@ -176,6 +176,53 @@ func TestDecodeBitmap(t *testing.T) {
 	}
 }
 
+func TestDecodeTextScreenExtendedColor(t *testing.T) {
+	screenData := make([]byte, 1000)
+	screenData[0] = 0x00
+	screenData[1] = 0x40
+	screenData[2] = 0x80
+	screenData[3] = 0xC0
+	colorRAM := make([]byte, 1000)
+	for i := range 4 {
+		colorRAM[i] = byte(ColorWhite)
+	}
+	charsetData := make([]byte, 2048)
+	charsetData[0] = 0b10000000
+	bgColors := []byte{byte(ColorBlack), byte(ColorRed), byte(ColorGreen), byte(ColorBlue)}
+
+	img := DecodeTextScreen(screenData, colorRAM, charsetData, bgColors, ScreenExtendedColor)
+	for i, wantBG := range bgColors {
+		x := i * 8
+		if got := img.ColorIndexAt(x, 0); got != byte(ColorWhite) {
+			t.Errorf("cell %d foreground = %d, want %d", i, got, ColorWhite)
+		}
+		if got := img.ColorIndexAt(x+1, 0); got != wantBG {
+			t.Errorf("cell %d background = %d, want %d", i, got, wantBG)
+		}
+	}
+}
+
+func TestDecodeTextScreenMulticolorText(t *testing.T) {
+	screenData := make([]byte, 1000)
+	colorRAM := make([]byte, 1000)
+	colorRAM[0] = 0x0B
+	charsetData := make([]byte, 2048)
+	charsetData[0] = 0b00011011
+	bgColors := []byte{byte(ColorBlack), byte(ColorRed), byte(ColorGreen)}
+
+	img := DecodeTextScreen(screenData, colorRAM, charsetData, bgColors, ScreenMulticolorText)
+	want := []byte{byte(ColorBlack), byte(ColorRed), byte(ColorGreen), byte(ColorCyan)}
+	for pair, wantColor := range want {
+		x := pair * 2
+		if got := img.ColorIndexAt(x, 0); got != wantColor {
+			t.Errorf("pixel pair %d = %d, want %d", pair, got, wantColor)
+		}
+		if got := img.ColorIndexAt(x+1, 0); got != wantColor {
+			t.Errorf("pixel pair %d = %d, want %d", pair, got, wantColor)
+		}
+	}
+}
+
 func TestSpriteImage(t *testing.T) {
 	raw := make([]byte, 64)
 	// Row 0: top row, bytes 0, 1, 2. Let's set some bits
@@ -221,6 +268,54 @@ func TestSpriteImage(t *testing.T) {
 	}
 	if got := imgExpand.ColorIndexAt(2, 0); got != 0 {
 		t.Errorf("got %d, want 0", got)
+	}
+}
+
+func TestSpriteImageMulticolor(t *testing.T) {
+	raw := make([]byte, 64)
+	// byte 0: 0b01101100
+	// bit pair 7-6: 01 (MC0)
+	// bit pair 5-4: 10 (Main color)
+	// bit pair 3-2: 11 (MC1)
+	// bit pair 1-0: 00 (Transparent)
+	raw[0] = 0b01101100
+
+	sprite := &Sprite{
+		Color:       2, // Red
+		Multicolor:  true,
+		Multicolor0: 5, // Green
+		Multicolor1: 7, // Yellow
+		Raw:         raw,
+	}
+
+	img, err := sprite.Image()
+	if err != nil {
+		t.Fatalf("Image(): %v", err)
+	}
+	// x=0,1 (bit pair 01 -> MC0 -> index 1)
+	if got := img.ColorIndexAt(0, 0); got != 1 {
+		t.Errorf("pixel (0,0) = %d, want 1 (MC0)", got)
+	}
+	if got := img.ColorIndexAt(1, 0); got != 1 {
+		t.Errorf("pixel (1,0) = %d, want 1 (MC0)", got)
+	}
+	// x=2,3 (bit pair 10 -> Main color -> index 2)
+	if got := img.ColorIndexAt(2, 0); got != 2 {
+		t.Errorf("pixel (2,0) = %d, want 2 (Main Color)", got)
+	}
+	if got := img.ColorIndexAt(3, 0); got != 2 {
+		t.Errorf("pixel (3,0) = %d, want 2 (Main Color)", got)
+	}
+	// x=4,5 (bit pair 11 -> MC1 -> index 3)
+	if got := img.ColorIndexAt(4, 0); got != 3 {
+		t.Errorf("pixel (4,0) = %d, want 3 (MC1)", got)
+	}
+	if got := img.ColorIndexAt(5, 0); got != 3 {
+		t.Errorf("pixel (5,0) = %d, want 3 (MC1)", got)
+	}
+	// x=6,7 (bit pair 00 -> Transparent -> index 0)
+	if got := img.ColorIndexAt(6, 0); got != 0 {
+		t.Errorf("pixel (6,0) = %d, want 0 (Transparent)", got)
 	}
 }
 
@@ -403,4 +498,3 @@ func TestCharsetImageMap(t *testing.T) {
 		t.Errorf("char 0 pixel (1,0) = %d, want 0", got)
 	}
 }
-

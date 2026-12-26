@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"image"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -106,12 +107,20 @@ character set is active.`,
 
 func newSpritesCmd() *cobra.Command {
 	var outDir string
+	var all bool
+	var transparent bool
 
 	cmd := &cobra.Command{
 		Use:   "sprites",
 		Short: "Show all 8 hardware sprites or dump active sprites to PNG",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Pause the C64 before reading sprites. The $01 remap in
+			// Debug.Sprites() (needed when sprite data is in I/O or ROM
+			// space) could crash a running game.
+			_ = client.Machine.Pause(context.Background())
+			defer func() { _ = client.Machine.Resume(context.Background()) }()
+
 			sprites, err := client.Debug.Sprites(context.Background())
 			if err != nil {
 				return err
@@ -123,7 +132,8 @@ func newSpritesCmd() *cobra.Command {
 				}
 				saved := 0
 				for _, s := range sprites {
-					if s.Enabled {
+					if s.Enabled || all {
+						s.Transparent = transparent
 						img, err := s.Image()
 						if err != nil {
 							return fmt.Errorf("render sprite %d: %w", s.Number, err)
@@ -143,39 +153,51 @@ func newSpritesCmd() *cobra.Command {
 					}
 				}
 				if saved == 0 {
-					fmt.Println("No active sprites to dump.")
+					fmt.Println("No active sprites to dump. (Tip: Use -a/--all to dump all 8 hardware sprites, or use 'c64ctl charset -o' for tile-based graphics)")
 				}
 				return nil
 			}
 
 			for _, s := range sprites {
-				if s.Enabled {
-					fmt.Printf("Sprite %d: X=%3d Y=%3d Color=%d MC=%v XExp=%v YExp=%v\n",
-						s.Number, s.X, s.Y, s.Color, s.Multicolor, s.XExpand, s.YExpand)
+				if s.Enabled || all {
+					fmt.Printf("Sprite %d: X=%3d Y=%3d Color=%d MC=%v XExp=%v YExp=%v Enabled=%v\n",
+						s.Number, s.X, s.Y, s.Color, s.Multicolor, s.XExpand, s.YExpand, s.Enabled)
 				}
 			}
 			return nil
 		},
 	}
 
-	cmd.Flags().StringVarP(&outDir, "out", "o", "", "Directory to save active sprite PNG images")
+	cmd.Flags().StringVarP(&outDir, "out", "o", "", "Directory to save sprite PNG images")
+	cmd.Flags().BoolVarP(&all, "all", "a", false, "Include disabled hardware sprites")
+	cmd.Flags().BoolVarP(&transparent, "transparent", "t", false, "Use transparent background instead of VIC background color")
 	return cmd
 }
 
 func newScreenshotCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "screenshot <file.png>",
-		Short: "Grab a bitmap-mode screenshot and save as PNG",
-		Long: `Capture the current VIC-II bitmap display (standard or multicolor) and save
-it as a 320×200 PNG image. Requires the C64 to be in bitmap mode.`,
+		Short: "Grab screen as PNG (supports bitmap, text, and multicolor modes)",
+		Long: `Capture the current VIC-II display (bitmap, standard text, or multicolor text)
+and save it as a 320×200 PNG image.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
 			outFile := args[0]
 
-			img, err := client.Debug.Bitmap(ctx)
+			if err := client.Machine.Pause(ctx); err != nil {
+				return fmt.Errorf("pause C64: %w", err)
+			}
+			img, err := client.Debug.Screenshot(ctx)
+			resumeErr := client.Machine.Resume(ctx)
 			if err != nil {
+				if resumeErr != nil {
+					return fmt.Errorf("screenshot: %w (resume C64: %v)", err, resumeErr)
+				}
 				return fmt.Errorf("screenshot: %w", err)
+			}
+			if resumeErr != nil {
+				return fmt.Errorf("resume C64: %w", resumeErr)
 			}
 
 			f, err := os.Create(outFile)
@@ -193,5 +215,57 @@ it as a 320×200 PNG image. Requires the C64 to be in bitmap mode.`,
 		},
 	}
 
+	return cmd
+}
+
+func newCharsetCmd() *cobra.Command {
+	var outFile string
+
+	cmd := &cobra.Command{
+		Use:   "charset",
+		Short: "Dump active character set to PNG image sheet",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := context.Background()
+			cs, err := client.Debug.Charset(ctx)
+			if err != nil {
+				return err
+			}
+
+			if outFile != "" {
+				mode, _ := client.Debug.ScreenMode(ctx)
+				var img image.Image
+				if mode == c64.ScreenMulticolorText {
+					bgColors, err := client.Machine.ReadMemory(ctx, 0xD021, 3)
+					var bg0, bg1, bg2 c64.Color
+					if err == nil && len(bgColors) >= 3 {
+						bg0 = c64.Color(bgColors[0] & 0x0F)
+						bg1 = c64.Color(bgColors[1] & 0x0F)
+						bg2 = c64.Color(bgColors[2] & 0x0F)
+					}
+					img = cs.MulticolorImageMap(bg0, bg1, bg2, c64.ColorWhite)
+				} else {
+					img = cs.ImageMap(c64.ColorWhite, c64.ColorBlack)
+				}
+
+				f, err := os.Create(outFile)
+				if err != nil {
+					return fmt.Errorf("create %s: %w", outFile, err)
+				}
+				defer f.Close()
+
+				if err := png.Encode(f, img); err != nil {
+					return fmt.Errorf("encode %s: %w", outFile, err)
+				}
+				fmt.Printf("✓ Saved charset sheet (256x64) to %s\n", outFile)
+				return nil
+			}
+
+			fmt.Println("Active character set read (2048 bytes). Use -o <file.png> to save 256x64 character map.")
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVarP(&outFile, "out", "o", "", "Save 256-character grid as PNG sheet")
 	return cmd
 }

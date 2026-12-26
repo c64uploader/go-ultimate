@@ -50,10 +50,11 @@ c64ctl rm <remote_pattern...> # Delete file(s) on C64 via FTP
 c64ctl type <text>           # Type text on the C64 keyboard
 c64ctl press <key> [key...]  # Simulate keypress (Note: buggy and unreliable in games with custom IRQ/hardware keyboard scanners)
 c64ctl screen [--hex]        # Read current 25×40 screen text (or hex dump with --hex)
-c64ctl screenshot <file.png> # Capture bitmap-mode screenshot as 320×200 PNG (fails if not in bitmap mode)
+c64ctl screenshot <file.png> # Capture VIC-II screen, including text, extended-color, bitmap, and sprites, as 320×200 PNG
 c64ctl screenmode            # Show VIC-II display mode and character set
 c64ctl basic                 # Read tokenized BASIC program from RAM
 c64ctl sprites [-o <dir>]    # Show hardware sprites or dump active sprites to PNG
+c64ctl charset [-o <file>]   # Dump active character set as 256x64 PNG image sheet
 ```
 
 ### Device Configuration

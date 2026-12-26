@@ -129,9 +129,9 @@ func ColorName(index int) string {
 
 // Screen is decoded 25×40 text plus raw screen and color RAM bytes.
 type Screen struct {
-	Rows      []string `json:"screen"`  // 25 decoded text rows (empty in bitmap modes)
-	RawScreen []byte   `json:"-"`       // 1000 screen-code bytes (or color data in bitmap modes)
-	RawColor  []byte   `json:"-"`       // 1000 color-RAM bytes
+	Rows      []string          `json:"screen"`  // 25 decoded text rows (empty in bitmap modes)
+	RawScreen []byte            `json:"-"`       // 1000 screen-code bytes (or color data in bitmap modes)
+	RawColor  []byte            `json:"-"`       // 1000 color-RAM bytes
 	Charset   codec.CharsetMode `json:"charset"` // active character set ($D018 bit 3)
 	Mode      ScreenMode        `json:"mode"`    // VIC-II display mode
 }
@@ -150,9 +150,9 @@ func (s *Screen) Dump() string {
 type HexFormat int
 
 const (
-	HexScreen HexFormat = 1 << iota // raw screen codes
-	HexPETSCII                      // PETSCII equivalents
-	HexColor                        // color RAM
+	HexScreen  HexFormat = 1 << iota // raw screen codes
+	HexPETSCII                       // PETSCII equivalents
+	HexColor                         // color RAM
 )
 
 // isBitmap returns true if the screen mode is a bitmap mode.
@@ -335,6 +335,62 @@ func (cs *Charset) ImageMap(fg, bg Color) *image.Paletted {
 	return img
 }
 
+// MulticolorCharacterImage renders a single character as an 8×8 paletted image
+// in multicolor text mode using 4 colors: bg0 ($D021), bg1 ($D022), bg2 ($D023), and fg.
+func (cs *Charset) MulticolorCharacterImage(index int, bg0, bg1, bg2, fg Color) (*image.Paletted, error) {
+	dots, err := cs.Character(index)
+	if err != nil {
+		return nil, err
+	}
+	charPalette := color.Palette{
+		palette[bg0&0x0F],
+		palette[bg1&0x0F],
+		palette[bg2&0x0F],
+		palette[fg&0x0F],
+	}
+	img := image.NewPaletted(image.Rect(0, 0, 8, 8), charPalette)
+	for y := range 8 {
+		b := dots[y]
+		for x := range 8 {
+			bitCol := x &^ 1
+			shift := uint(6 - bitCol)
+			bitPair := (b >> shift) & 3
+			img.SetColorIndex(x, y, bitPair)
+		}
+	}
+	return img, nil
+}
+
+// MulticolorImageMap renders all 256 characters in a 32-column × 8-row grid (256×64 pixels)
+// in multicolor text mode using 4 colors: bg0 ($D021), bg1 ($D022), bg2 ($D023), and fg.
+func (cs *Charset) MulticolorImageMap(bg0, bg1, bg2, fg Color) *image.Paletted {
+	charPalette := color.Palette{
+		palette[bg0&0x0F],
+		palette[bg1&0x0F],
+		palette[bg2&0x0F],
+		palette[fg&0x0F],
+	}
+	img := image.NewPaletted(image.Rect(0, 0, 256, 64), charPalette)
+	for i := range 256 {
+		if len(cs.Raw) < i*8+8 {
+			break
+		}
+		dots := cs.Raw[i*8 : i*8+8]
+		col := (i % 32) * 8
+		row := (i / 32) * 8
+		for y := range 8 {
+			b := dots[y]
+			for x := range 8 {
+				bitCol := x &^ 1
+				shift := uint(6 - bitCol)
+				bitPair := (b >> shift) & 3
+				img.SetColorIndex(col+x, row+y, bitPair)
+			}
+		}
+	}
+	return img
+}
+
 // Sprite is one of the eight VIC-II hardware sprites.
 //
 // Multicolor0 and Multicolor1 are shared VIC-II registers ($D025/$D026),
@@ -351,6 +407,8 @@ type Sprite struct {
 	YExpand     bool   `json:"y_expand,omitempty"`
 	Multicolor0 int    `json:"multicolor_0,omitempty"`
 	Multicolor1 int    `json:"multicolor_1,omitempty"`
+	BgColor     int    `json:"bg_color,omitempty"`
+	Transparent bool   `json:"transparent,omitempty"`
 	Raw         []byte `json:"-"`
 }
 
@@ -373,15 +431,30 @@ func (s *Sprite) Image() (*image.Paletted, error) {
 		return nil, fmt.Errorf("c64: sprite %d: sprite data too short: %d bytes, need at least 63", s.Number, len(s.Raw))
 	}
 
-	// Index 0: Transparent
-	// Index 1: Main Sprite Color
-	// Index 2: Sprite Multicolor 0
-	// Index 3: Sprite Multicolor 1
-	spritePalette := color.Palette{
-		color.RGBA{0, 0, 0, 0},
-		palette[s.Color&0x0F].(color.RGBA),
-		palette[s.Multicolor0&0x0F].(color.RGBA),
-		palette[s.Multicolor1&0x0F].(color.RGBA),
+	var bgRGBA color.Color = color.RGBA{0, 0, 0, 0}
+	if !s.Transparent {
+		bgRGBA = palette[s.BgColor&0x0F]
+	}
+
+	var spritePalette color.Palette
+	if s.Multicolor {
+		// Index 0: Background / Transparent
+		// Index 1: Sprite Multicolor 0 ($D025)
+		// Index 2: Main Sprite Color ($D027+i)
+		// Index 3: Sprite Multicolor 1 ($D026)
+		spritePalette = color.Palette{
+			bgRGBA,
+			palette[s.Multicolor0&0x0F].(color.RGBA),
+			palette[s.Color&0x0F].(color.RGBA),
+			palette[s.Multicolor1&0x0F].(color.RGBA),
+		}
+	} else {
+		// Index 0: Background / Transparent
+		// Index 1: Main Sprite Color
+		spritePalette = color.Palette{
+			bgRGBA,
+			palette[s.Color&0x0F].(color.RGBA),
+		}
 	}
 
 	width, height := 24, 21
@@ -414,26 +487,11 @@ func (s *Sprite) Image() (*image.Paletted, error) {
 			if s.Multicolor {
 				bitCol := spriteX &^ 1
 				shift := 22 - bitCol
-				bitPair := (rowBits >> shift) & 3
-
-				switch bitPair {
-				case 0:
-					colorIdx = 0
-				case 1:
-					colorIdx = 2
-				case 2:
-					colorIdx = 1
-				case 3:
-					colorIdx = 3
-				}
+				colorIdx = byte((rowBits >> shift) & 3)
 			} else {
 				shift := 23 - spriteX
-				bit := (rowBits >> shift) & 1
-
-				if bit == 1 {
+				if (rowBits>>shift)&1 != 0 {
 					colorIdx = 1
-				} else {
-					colorIdx = 0
 				}
 			}
 
@@ -609,6 +667,80 @@ func DecodeBitmap(bitmapData, screenColors, colorRAM []byte, bgColor byte, isMul
 					colorIdx = screenColors[charIdx] >> 4
 				} else {
 					colorIdx = screenColors[charIdx] & 0x0F
+				}
+			}
+
+			img.SetColorIndex(x, y, colorIdx)
+		}
+	}
+
+	return img
+}
+
+// DecodeTextScreen builds a 320×200 image from screen character codes (1000 bytes),
+// color RAM (1000 bytes), charset dot patterns (2048 bytes), background colors ($D021-$D023),
+// and mode flags.
+func DecodeTextScreen(screenData, colorRAM, charsetData []byte, bgColors []byte, mode ScreenMode) *image.Paletted {
+	img := image.NewPaletted(image.Rect(0, 0, 320, 200), palette)
+
+	var bg0, bg1, bg2 byte
+	if len(bgColors) > 0 {
+		bg0 = bgColors[0] & 0x0F
+	}
+	if len(bgColors) > 1 {
+		bg1 = bgColors[1] & 0x0F
+	}
+	if len(bgColors) > 2 {
+		bg2 = bgColors[2] & 0x0F
+	}
+
+	for y := range 200 {
+		cy := y / 8
+		py := y % 8
+		for x := range 320 {
+			cx := x / 8
+			charIdx := cy*40 + cx
+			screenCode := screenData[charIdx]
+			charNum := int(screenCode)
+			bgIndex := 0
+			if mode == ScreenExtendedColor {
+				bgIndex = int(screenCode >> 6)
+				charNum &= 0x3F
+			}
+			charColor := colorRAM[charIdx] & 0x0F
+
+			var charByte byte
+			if len(charsetData) >= charNum*8+py+1 {
+				charByte = charsetData[charNum*8+py]
+			}
+
+			var colorIdx byte
+			switch {
+			case mode == ScreenExtendedColor:
+				if (charByte >> (7 - (x % 8)) & 1) != 0 {
+					colorIdx = charColor
+				} else if bgIndex < len(bgColors) {
+					colorIdx = bgColors[bgIndex] & 0x0F
+				}
+			case mode == ScreenMulticolorText && charColor >= 8:
+				shift := 6 - ((x % 8) & 0xFE)
+				bitPair := (charByte >> shift) & 3
+				switch bitPair {
+				case 0:
+					colorIdx = bg0
+				case 1:
+					colorIdx = bg1
+				case 2:
+					colorIdx = bg2
+				case 3:
+					colorIdx = charColor & 0x07
+				}
+			default:
+				shift := 7 - (x % 8)
+				if (charByte>>shift)&1 != 0 {
+					colorIdx = charColor
+				} else {
+					colorIdx = bg0
 				}
 			}
 
