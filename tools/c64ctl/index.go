@@ -32,8 +32,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 const (
@@ -146,6 +148,7 @@ type FindOptions struct {
 	FilterType   string
 	FilterFolder string
 	Limit        int
+	Fuzzy        bool
 }
 
 // FindResult contains search results and match counts.
@@ -290,7 +293,7 @@ func (idx *Index) Find(opts FindOptions) (FindResult, error) {
 
 	var re *regexp.Regexp
 	var literalPrefix string
-	if opts.Query != "" && strings.ContainsAny(opts.Query, ".*+?^$()[]{}|\\") {
+	if !opts.Fuzzy && opts.Query != "" && strings.ContainsAny(opts.Query, ".*+?^$()[]{}|\\") {
 		var err error
 		re, err = regexp.Compile("(?i)" + opts.Query)
 		if err != nil {
@@ -307,8 +310,13 @@ func (idx *Index) Find(opts FindOptions) (FindResult, error) {
 		numWorkers = 1
 	}
 
+	type matchItem struct {
+		index int
+		score int
+	}
+
 	chunkSize := (idx.entryCount + numWorkers - 1) / numWorkers
-	matchedIndices := make([][]int, numWorkers)
+	matchedIndices := make([][]matchItem, numWorkers)
 
 	var wg sync.WaitGroup
 	for w := 0; w < numWorkers; w++ {
@@ -321,7 +329,7 @@ func (idx *Index) Find(opts FindOptions) (FindResult, error) {
 				endIdx = idx.entryCount
 			}
 
-			var local []int
+			var local []matchItem
 			for i := startIdx; i < endIdx; i++ {
 				if targetExtID != 0 && idx.extTable[i] != targetExtID {
 					continue
@@ -335,8 +343,15 @@ func (idx *Index) Find(opts FindOptions) (FindResult, error) {
 				relEnd := binary.LittleEndian.Uint32(idx.data[idx.offsetTablePos+(i+1)*4 : idx.offsetTablePos+(i+2)*4])
 				relBytes := idx.stringPool[relStart:relEnd]
 
+				score := 0
 				if opts.Query != "" {
-					if re != nil {
+					if opts.Fuzzy {
+						ok, s := FuzzyMatchBytes(relBytes, opts.Query)
+						if !ok {
+							continue
+						}
+						score = s
+					} else if re != nil {
 						if literalPrefix != "" && !ContainsIgnoreCaseBytes(relBytes, literalPrefix) {
 							continue
 						}
@@ -348,21 +363,31 @@ func (idx *Index) Find(opts FindOptions) (FindResult, error) {
 					}
 				}
 
-				local = append(local, i)
+				local = append(local, matchItem{index: i, score: score})
 			}
 			matchedIndices[workerID] = local
 		}(w)
 	}
 	wg.Wait()
 
-	var matches []string
+	var allItems []matchItem
 	for _, local := range matchedIndices {
-		for _, i := range local {
-			relStart := binary.LittleEndian.Uint32(idx.data[idx.offsetTablePos+i*4 : idx.offsetTablePos+(i+1)*4])
-			relEnd := binary.LittleEndian.Uint32(idx.data[idx.offsetTablePos+(i+1)*4 : idx.offsetTablePos+(i+2)*4])
-			relPath := string(idx.stringPool[relStart:relEnd])
-			matches = append(matches, filepath.Join(idx.root, relPath))
-		}
+		allItems = append(allItems, local...)
+	}
+
+	if opts.Fuzzy && len(allItems) > 1 {
+		sort.SliceStable(allItems, func(i, j int) bool {
+			return allItems[i].score > allItems[j].score
+		})
+	}
+
+	var matches []string
+	for _, item := range allItems {
+		i := item.index
+		relStart := binary.LittleEndian.Uint32(idx.data[idx.offsetTablePos+i*4 : idx.offsetTablePos+(i+1)*4])
+		relEnd := binary.LittleEndian.Uint32(idx.data[idx.offsetTablePos+(i+1)*4 : idx.offsetTablePos+(i+2)*4])
+		relPath := string(idx.stringPool[relStart:relEnd])
+		matches = append(matches, filepath.Join(idx.root, relPath))
 	}
 
 	total := len(matches)
@@ -377,6 +402,262 @@ func (idx *Index) Find(opts FindOptions) (FindResult, error) {
 		TotalMatches: total,
 		Displayed:    displayed,
 	}, nil
+}
+
+// FuzzyMatchBytes checks if query fuzzy matches s case-insensitively.
+// Returns true and a match score (higher is better) if matched.
+func FuzzyMatchBytes(s []byte, query string) (bool, int) {
+	terms := strings.Fields(query)
+	if len(terms) == 0 {
+		return true, 0
+	}
+
+	totalScore := 0
+	for _, term := range terms {
+		ok, score := fuzzyMatchSingleTerm(s, term)
+		if !ok {
+			return false, 0
+		}
+		totalScore += score
+	}
+	return true, totalScore
+}
+
+func fuzzyMatchSingleTerm(s []byte, query string) (bool, int) {
+	if query == "" {
+		return true, 0
+	}
+
+	if !isASCII(query) {
+		return fuzzyMatchRunes([]rune(string(s)), []rune(query))
+	}
+
+	qLen := len(query)
+	if qLen > len(s) {
+		return false, 0
+	}
+
+	var positionBuffer [64]int
+	positions := positionBuffer[:]
+	if qLen > len(positionBuffer) {
+		positions = make([]int, qLen)
+	} else {
+		positions = positions[:qLen]
+	}
+
+	bestScore := 0
+	matched := false
+	for endIdx := qLen - 1; endIdx < len(s); endIdx++ {
+		if !byteEqualIgnoreCase(s[endIdx], query[qLen-1]) {
+			continue
+		}
+
+		positions[qLen-1] = endIdx
+		qIdx := qLen - 2
+		for sIdx := endIdx - 1; qIdx >= 0 && sIdx >= 0; sIdx-- {
+			if byteEqualIgnoreCase(s[sIdx], query[qIdx]) {
+				positions[qIdx] = sIdx
+				qIdx--
+			}
+		}
+		if qIdx >= 0 {
+			continue
+		}
+
+		score := scoreByteMatch(s, positions)
+		if score > 0 && (!matched || score > bestScore) {
+			bestScore = score
+			matched = true
+		}
+	}
+
+	return matched, bestScore
+}
+
+func fuzzyMatchRunes(s, query []rune) (bool, int) {
+	if len(query) > len(s) {
+		return false, 0
+	}
+
+	bestScore := 0
+	matched := false
+	var positionBuffer [64]int
+	positions := positionBuffer[:]
+	if len(query) > len(positionBuffer) {
+		positions = make([]int, len(query))
+	} else {
+		positions = positions[:len(query)]
+	}
+
+	for endIdx := len(query) - 1; endIdx < len(s); endIdx++ {
+		if unicode.ToLower(s[endIdx]) != unicode.ToLower(query[len(query)-1]) {
+			continue
+		}
+
+		positions[len(query)-1] = endIdx
+		qIdx := len(query) - 2
+		for sIdx := endIdx - 1; qIdx >= 0 && sIdx >= 0; sIdx-- {
+			if unicode.ToLower(s[sIdx]) == unicode.ToLower(query[qIdx]) {
+				positions[qIdx] = sIdx
+				qIdx--
+			}
+		}
+		if qIdx >= 0 {
+			continue
+		}
+
+		score := scoreRuneMatch(s, positions)
+		if score > 0 && (!matched || score > bestScore) {
+			bestScore = score
+			matched = true
+		}
+	}
+
+	return matched, bestScore
+}
+
+func scoreByteMatch(s []byte, positions []int) int {
+	score := 10 + fuzzyBoundaryScore(s, positions[0])
+	consecutive := 0
+	contiguous := true
+	for i := 1; i < len(positions); i++ {
+		gap := positions[i] - positions[i-1] - 1
+		if gap == 0 {
+			consecutive++
+		} else {
+			consecutive = 0
+			contiguous = false
+		}
+		score += 10 + fuzzyBoundaryScore(s, positions[i]) + consecutiveScore(consecutive) - gap*3
+	}
+	if contiguous {
+		score += 1000
+	}
+	if positions[0] > bytesLastIndexSlash(s) {
+		score += 500
+	}
+	return fuzzyPassingScore(score, len(positions))
+}
+
+func scoreRuneMatch(s []rune, positions []int) int {
+	score := 10 + fuzzyBoundaryScoreRunes(s, positions[0])
+	consecutive := 0
+	contiguous := true
+	for i := 1; i < len(positions); i++ {
+		gap := positions[i] - positions[i-1] - 1
+		if gap == 0 {
+			consecutive++
+		} else {
+			consecutive = 0
+			contiguous = false
+		}
+		score += 10 + fuzzyBoundaryScoreRunes(s, positions[i]) + consecutiveScore(consecutive) - gap*3
+	}
+	if contiguous {
+		score += 1000
+	}
+	if positions[0] > lastRuneSlash(s) {
+		score += 500
+	}
+	return fuzzyPassingScore(score, len(positions))
+}
+
+func fuzzyPassingScore(score, queryLength int) int {
+	minScore := queryLength * 15
+	if minScore < 25 {
+		minScore = 25
+	}
+	if score < minScore {
+		return 0
+	}
+	return score
+}
+
+func consecutiveScore(consecutive int) int {
+	if consecutive == 0 {
+		return 0
+	}
+	return 30 + consecutive*10
+}
+
+func fuzzyBoundaryScore(s []byte, i int) int {
+	if isBoundary(s, i) {
+		return 40
+	}
+	return 0
+}
+
+func fuzzyBoundaryScoreRunes(s []rune, i int) int {
+	if isBoundaryRune(s, i) {
+		return 40
+	}
+	return 0
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func byteEqualIgnoreCase(b1, b2 byte) bool {
+	if b1 == b2 {
+		return true
+	}
+	if b1 >= 'A' && b1 <= 'Z' {
+		b1 += 'a' - 'A'
+	}
+	if b2 >= 'A' && b2 <= 'Z' {
+		b2 += 'a' - 'A'
+	}
+	return b1 == b2
+}
+
+func isBoundary(s []byte, i int) bool {
+	if i == 0 {
+		return true
+	}
+	prev := s[i-1]
+	if prev == '/' || prev == '\\' || prev == '-' || prev == '_' || prev == '.' || prev == ' ' || prev == '(' || prev == ']' {
+		return true
+	}
+	curr := s[i]
+	if curr >= 'A' && curr <= 'Z' && prev >= 'a' && prev <= 'z' {
+		return true
+	}
+	return false
+}
+
+func isBoundaryRune(s []rune, i int) bool {
+	if i == 0 {
+		return true
+	}
+	prev := s[i-1]
+	if prev == '/' || prev == '\\' || prev == '-' || prev == '_' || prev == '.' || prev == ' ' || prev == '(' || prev == ']' {
+		return true
+	}
+	return unicode.IsUpper(s[i]) && unicode.IsLower(prev)
+}
+
+func bytesLastIndexSlash(s []byte) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '/' || s[i] == '\\' {
+			return i
+		}
+	}
+	return -1
+}
+
+func lastRuneSlash(s []rune) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '/' || s[i] == '\\' {
+			return i
+		}
+	}
+	return -1
 }
 
 // ContainsIgnoreCaseBytes checks if s contains substr case-insensitively without string allocations.

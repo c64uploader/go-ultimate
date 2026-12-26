@@ -34,6 +34,7 @@ Examples:
   c64ctl type LOAD "*",8,1         Type a BASIC command
   c64ctl screen                    Read the screen
   c64ctl find karate               Search local game collection
+  c64ctl find -z gakarate          Fuzzy search game collection
 
 Cache:
   c64ctl build-cache  Indexes the local assembly64 collection
@@ -116,6 +117,7 @@ func registerCommands(root *cobra.Command) {
 	root.AddCommand(newBasicCmd())
 	root.AddCommand(newSpritesCmd())
 	root.AddCommand(newScreenshotCmd())
+	root.AddCommand(newCharsetCmd())
 
 	// cmd_joy.go
 	root.AddCommand(newJoyCmd())

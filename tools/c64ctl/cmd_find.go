@@ -22,6 +22,7 @@ func cacheBinFile() string {
 var findType string
 var findFolder string
 var findLimit int
+var findFuzzy bool
 
 func newFindCmd() *cobra.Command {
 	findCmd := &cobra.Command{
@@ -30,21 +31,36 @@ func newFindCmd() *cobra.Command {
 		Long: `Search for files by name or regex pattern across Games, Demos, Music, etc. Uses cache for instant results.
 
 Query supports case-insensitive egrep/ripgrep-style regex (e.g., "mayhem.*stix" or "stix|karate").
+Use --fuzzy / -z to enable boundary-aware fuzzy sub-sequence matching.
 Query is optional - omit it to list all files (use with -t/-f to narrow down).
-Use --limit 0 to show all matches (pipe to grep/rg for further filtering).`,
+Use --limit 0 to show all matches (pipe to grep/rg for further filtering).
+
+Examples:
+  c64ctl find karate                    # Substring search
+  c64ctl find -z gakarate               # Fuzzy search (e.g. Games/Action/.../Karate.d64)
+  c64ctl find -z "games csdb karate"    # Multi-term fuzzy search
+  c64ctl find -t crt -f Games karate    # Search by extension and folder`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			q := ""
 			if len(args) > 0 {
 				q = args[0]
 			}
-			return cmdFind(q, findType, findFolder, findLimit)
+			return cmdFind(q, findType, findFolder, findLimit, findFuzzy)
 		},
 	}
 	findCmd.Flags().StringVarP(&findType, "type", "t", "", "Filter by type: prg, crt, d64, d71, d81, g64, tap, t64, sid, mod")
 	findCmd.Flags().StringVarP(&findFolder, "folder", "f", "", "Filter by folder: Games, Demos, Music, Discmags, Tools, Graphics")
 	findCmd.Flags().IntVarP(&findLimit, "limit", "l", 30, "Max results to show (0 = no limit)")
+	findCmd.Flags().BoolVarP(&findFuzzy, "fuzzy", "z", false, "Enable fuzzy sub-sequence matching")
 	findCmd.Flags().StringVar(&c64CacheDir, "cache-dir", "", "Directory to store index cache files")
+
+	_ = findCmd.RegisterFlagCompletionFunc("type", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return CacheExtensions, cobra.ShellCompDirectiveNoFileComp
+	})
+	_ = findCmd.RegisterFlagCompletionFunc("folder", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return SearchDirs, cobra.ShellCompDirectiveNoFileComp
+	})
 	return findCmd
 }
 
@@ -87,7 +103,7 @@ func cmdBuildCache(root string) error {
 	return BuildIndexFile(root, cacheBinFile())
 }
 
-func cmdFind(query string, filterType string, filterFolder string, limit int) error {
+func cmdFind(query string, filterType string, filterFolder string, limit int, fuzzy bool) error {
 	root := c64Assembly64Path
 	if root == "" {
 		root = envOrDefault("C64U_ASSEMBLY64_PATH", assembly64Root())
@@ -109,6 +125,7 @@ func cmdFind(query string, filterType string, filterFolder string, limit int) er
 		FilterType:   filterType,
 		FilterFolder: filterFolder,
 		Limit:        limit,
+		Fuzzy:        fuzzy,
 	})
 	if err != nil {
 		return err
